@@ -8,6 +8,8 @@ import (
 	"imgserver/internal/pkg/dirmanager"
 	"imgserver/internal/pkg/imageprocessor"
 	"imgserver/internal/pkg/metrics"
+	"imgserver/internal/pkg/promptmanager"
+	"imgserver/internal/pkg/promptresolver"
 	"imgserver/internal/pkg/timerange"
 	"log/slog"
 	"math/rand"
@@ -21,16 +23,8 @@ import (
 	"github.com/patrickmn/go-cache"
 )
 
-// Определяем тип Status как новый тип на основе int
-type generatorType int
-
-// Определяем константы для статусов с использованием iota
-const (
-	YandexArt  generatorType = iota // 0
-	OldPicture                      // 1
-)
-
 const BLACK_FILE_NAME = "black.jpeg"
+const BLACK_PICTURE_OPERATION_TYPE = "BlackPicture"
 const TEMPORARY_IMAGE_DIR = "tmp_images"
 
 type Status string
@@ -41,6 +35,13 @@ const (
 	StatusPending Status = "pending"
 	StatusDone    Status = "done"
 	StatusError   Status = "error"
+)
+
+type OperationStage string
+
+const (
+	OperationStagePrompt OperationStage = "prompt_generation"
+	OperationStageImage  OperationStage = "image_generation"
 )
 
 const (
@@ -55,16 +56,21 @@ type SleepTime struct {
 }
 
 type NextGenerationData struct {
+	GenerationData *GenerationData
+	Provider       string
+}
+
+type GenerationData struct {
 	GenerationParameters *GenerationParameters
-	Provider             string
+	PromptId             string
 }
 
 type OperMngr struct {
-	pendingOperations        *cache.Cache
-	completeOperations       *cache.Cache
-	logger                   *slog.Logger
-	imageProviders           []*ImageProvider
-	imageProvidersWithPrompt []*ImageProvider
+	pendingOperations  *cache.Cache
+	completeOperations *cache.Cache
+	logger             *slog.Logger
+	imageProviders     []*ImageProvider
+	promptResolver     promptresolver.PromptResolver
 	//ydArt              *ydart.YdArt
 	dirManager      *dirmanager.DirManager
 	dirManagerTemp  *dirmanager.DirManager
@@ -83,20 +89,27 @@ type OperStatus struct {
 }
 
 type Operation struct {
-	Id         string
-	Provider   *ImageProvider
-	ExternalId string
-	FileName   string
-	Type       generatorType
-	status     *OperStatus
+	Id           string
+	Provider     *ImageProvider
+	ExternalId   string
+	FileName     string
+	Type         string
+	isDirectCall bool
+	status       *OperStatus
+	stage        OperationStage
 }
 
 func NewOperMngr(thresholdMinutes int,
 	imageParameters imageprocessor.ImageParameters,
 	sleepTimes []*SleepTime,
+	promptResolver promptresolver.PromptResolver,
 	dirManager *dirmanager.DirManager,
 	metrics *metrics.AppMetrics,
 	logger *slog.Logger) (*OperMngr, error) {
+	if promptResolver == nil {
+		return nil, fmt.Errorf("prompt resolver is not configured")
+	}
+
 	pendingOperations := cache.New(1*time.Hour, 2*time.Hour)
 	completeOperations := cache.New(1*time.Hour, 2*time.Hour)
 
@@ -109,6 +122,7 @@ func NewOperMngr(thresholdMinutes int,
 	operMng := OperMngr{
 		pendingOperations:  pendingOperations,
 		completeOperations: completeOperations,
+		promptResolver:     promptResolver,
 		dirManager:         dirManager,
 		dirManagerTemp:     dirManagerTemp,
 		logger:             logger,
@@ -124,9 +138,6 @@ func NewOperMngr(thresholdMinutes int,
 
 func (op *OperMngr) AddImageProvider(imageProvider *ImageProvider) {
 	op.imageProviders = append(op.imageProviders, imageProvider)
-	if (*imageProvider).GetProperties().IsCanWorkWithPrompt {
-		op.imageProvidersWithPrompt = append(op.imageProvidersWithPrompt, imageProvider)
-	}
 }
 
 func (op *OperMngr) Start() error {
@@ -176,10 +187,10 @@ func (op *OperMngr) GetProviders() []Provider {
 	return result
 }
 
-func (op *OperMngr) AddOperationIntoQueue(providerCode string, parameters GenerationParameters) error {
+func (op *OperMngr) AddOperationIntoQueue(providerCode string, generationData GenerationData) error {
 	op.mutexNG.Lock()
 	defer op.mutexNG.Unlock()
-	op.nextGeneration = &NextGenerationData{Provider: providerCode, GenerationParameters: &parameters}
+	op.nextGeneration = &NextGenerationData{Provider: providerCode, GenerationData: &generationData}
 	return nil
 }
 
@@ -189,20 +200,32 @@ func (op *OperMngr) StartOperation(optype string, prompt string) (string, error)
 	if ok {
 		// В очереди есть операция. Это самый приоритетный вариант
 		op.logger.Info("Start queued operation")
+		//TODO Надо как-то подумать передавать PromptId
 		return op.startQueueOperation(next)
 	} else if optype == "ydart" {
+		// TODO Надо явно указать как-то что это внешний провайдер (причём в некоторых случаях работающий строго с промптом)
 		// Запрошена явная генерация внешним провайдером
 		op.logger.Info("Start direct provider operation")
-		provider := op.getImageProvider(len(prompt) > 0)
+		provider := op.chooseDirectNotArchiveImageProvider(len(prompt) > 0)
 
-		var genParameters *GenerationParameters = nil
-		if len(prompt) > 0 {
-			genParameters = createGenerationParameters(prompt)
+		if provider == nil {
+			op.logger.Info("No suitable non-archive image provider")
+			return "", fmt.Errorf("no suitable non-archive image provider")
 		}
-		return op.startProviderOperation(provider, genParameters, true)
+
+		var genData *GenerationData = nil
+		if len(prompt) > 0 {
+			genParameters := createGenerationParameters(prompt)
+			genData = &GenerationData{GenerationParameters: genParameters}
+		}
+		return op.startProviderOperation(provider, genData, true)
 	} else if optype == "old" {
 		// Запрошено старое изображение
-		return op.startOldPictureOperation()
+		provider := op.chooseArchiveImageProvider()
+		if provider == nil {
+			return "", fmt.Errorf("no ready archive image provider")
+		}
+		return op.startProviderOperation(provider, nil, true)
 	}
 
 	return op.startAutoOperation()
@@ -218,57 +241,74 @@ func (op *OperMngr) getImageProviderByCode(providerCode string) (*ImageProvider,
 	return nil, false
 }
 
-func (op *OperMngr) getImageProvider(withPrompt bool) *ImageProvider {
-	if withPrompt {
-		if len(op.imageProvidersWithPrompt) == 1 {
-			op.logger.Debug("Get provider", "provider", (*op.imageProvidersWithPrompt[0]).GetImageProviderForImageServerName())
-			return op.imageProvidersWithPrompt[0]
-		}
+func (op *OperMngr) chooseImageProvider() *ImageProvider {
+	provider := op.chooseNotArchiveImageProvider()
 
-		idx := rand.Intn(len(op.imageProvidersWithPrompt))
-		op.logger.Debug("Get provider", "provider", (*op.imageProvidersWithPrompt[idx]).GetImageProviderForImageServerName())
-
-		return op.imageProvidersWithPrompt[idx]
-	} else {
-
-		if len(op.imageProviders) == 1 {
-			op.logger.Debug("Get provider", "provider", (*op.imageProviders[0]).GetImageProviderForImageServerName())
-			return op.imageProviders[0]
-		}
-
-		idx := rand.Intn(len(op.imageProviders))
-		op.logger.Debug("Get provider", "provider", (*op.imageProviders[idx]).GetImageProviderForImageServerName())
-
-		return op.imageProviders[idx]
+	if provider != nil {
+		return provider
 	}
+
+	provider = op.chooseArchiveImageProvider()
+	return provider
+}
+
+func (op *OperMngr) chooseDirectNotArchiveImageProvider(withPrompt bool) *ImageProvider {
+	// Перебираем неархивных провайдеров, которые могут принять задание
+	if withPrompt {
+		return op.chooseImageProviderByMatcher(func(ip ImageProvider) bool {
+			return !(ip).GetProperties().IsArchiveImageProvider && ip.GetProperties().IsCanWorkWithPrompt
+		})
+	}
+	return op.chooseImageProviderByMatcher(func(ip ImageProvider) bool {
+		return !(ip).GetProperties().IsArchiveImageProvider
+	})
 
 }
 
-func (op *OperMngr) chooseImageProvider() *ImageProvider {
-	// Перебираем провайдеров которые могут принять задание
-	var readyProviders []int
+func (op *OperMngr) chooseNotArchiveImageProvider() *ImageProvider {
+	// Перебираем неархивных провайдеров, которые могут принять задание
+	return op.chooseImageProviderByMatcher(func(ip ImageProvider) bool {
+		return !(ip).GetProperties().IsArchiveImageProvider && ip.IsReadyForRequest()
+	})
+}
+
+func (op *OperMngr) chooseArchiveImageProvider() *ImageProvider {
+	// Перебираем архивных провайдеров, которые могут принять задание
+	return op.chooseImageProviderByMatcher(func(ip ImageProvider) bool {
+		return (ip).GetProperties().IsArchiveImageProvider && ip.IsReadyForRequest()
+	})
+}
+
+func (op *OperMngr) chooseImageProviderByMatcher(matches func(ImageProvider) bool) *ImageProvider {
+	var providers []int
 	for idx, pr := range op.imageProviders {
-		if (*pr).IsReadyForRequest() {
-			readyProviders = append(readyProviders, idx)
+		if matches(*pr) {
+			providers = append(providers, idx)
 		}
 	}
+	provider := op.getRandomImageProvider(providers)
+	return provider
+}
 
-	if len(readyProviders) == 0 {
+func (op *OperMngr) getRandomImageProvider(providers []int) *ImageProvider {
+
+	if len(providers) == 0 {
 		return nil
-	} else if len(readyProviders) == 1 {
-		op.logger.Debug("Choose provider", "provider", (*op.imageProviders[readyProviders[0]]).GetImageProviderForImageServerName())
-		return op.imageProviders[readyProviders[0]]
+	} else if len(providers) == 1 {
+		op.logger.Debug("Choose provider", "provider", (*op.imageProviders[providers[0]]).GetImageProviderForImageServerName())
+		return op.imageProviders[providers[0]]
 	}
 
-	idx := rand.Intn(len(readyProviders))
-	op.logger.Debug("Choose provider", "provider", (*op.imageProviders[readyProviders[idx]]).GetImageProviderForImageServerName())
+	idx := rand.Intn(len(providers))
+	op.logger.Debug("Choose provider", "provider", (*op.imageProviders[providers[idx]]).GetImageProviderForImageServerName())
 
-	return op.imageProviders[idx]
+	return op.imageProviders[providers[idx]]
 }
 
 func (op *OperMngr) startAutoOperation() (string, error) {
 	op.logger.Info("Start auto operation")
 	now := time.Now()
+	var provider *ImageProvider = nil
 
 	st := op.checkSleepTime(now)
 
@@ -277,67 +317,45 @@ func (op *OperMngr) startAutoOperation() (string, error) {
 		if st.BlackImageMode {
 			return op.startBlackPictureOperation()
 		} else {
-			return op.startOldPictureOperation()
+			provider = op.chooseArchiveImageProvider()
+		}
+	} else {
+		if op.actioner.ThresholdOut(now) {
+			op.logger.Debug("Threshold")
+			// Внешний провайдер давно не вызывался
+			provider = op.chooseImageProvider()
+		} else {
+			provider = op.chooseArchiveImageProvider()
 		}
 	}
+	if provider == nil {
+		return "", fmt.Errorf("no ready image provider")
+	}
 
-	if op.actioner.ThresholdOut(now) {
-		op.logger.Debug("Threshold")
-		// Внешний провайдер давно не вызывался
-		provider := op.chooseImageProvider()
+	operation, err := op.startProviderOperation(provider, nil, false)
 
-		if provider == nil {
-			op.logger.Debug("Ready provider is nil")
-			// Вызываем менеджер старых изображений
-			return op.startOldPictureOperation()
-		}
-		operation, err := op.startProviderOperation(provider, nil, false)
-		if err != nil {
-			return "", err
-		}
+	if err != nil {
+		return "", err
+	}
+
+	if !(*provider).GetProperties().IsArchiveImageProvider {
 		// Обновляем время последнего вызова
 		op.actioner.SetLastCallTime(now)
-		return operation, nil
-	} else {
-		// Вызываем менеджер старых изображений
-		return op.startOldPictureOperation()
 	}
+	return operation, nil
 }
 
 func (op *OperMngr) startBlackPictureOperation() (string, error) {
 	op.logger.Info("Start black picture operation")
-	return op.startGetOldPictureFromLocalStorageOperation(true)
-}
-func (op *OperMngr) startOldPictureOperation() (string, error) {
-	op.logger.Info("Start old picture operation")
-	return op.startGetOldPictureFromLocalStorageOperation(false)
-}
-
-func (op *OperMngr) startGetOldPictureFromLocalStorageOperation(getBlackPicture bool) (string, error) {
+	file := BLACK_FILE_NAME
 	id := op.generateId()
-	var file string
-	if getBlackPicture {
-		file = BLACK_FILE_NAME
-	} else {
-		originalFile := op.dirManager.GetRandomFile()
-		imgBytes, err := os.ReadFile(originalFile)
 
-		if err != nil {
-			return id, fmt.Errorf("error when read file: %w", err)
-		}
-
-		file, err = op.saveFiles(id, imgBytes, false)
-		if err != nil {
-			return id, err
-		}
-
-	}
-
-	op.logger.Info("Start old picture operation", "file", file)
+	op.logger.Info("Choose black file", "file", file)
 	operation := Operation{
 		Id:         id,
 		ExternalId: "dirManagerOperation",
-		Type:       OldPicture,
+		Type:       BLACK_PICTURE_OPERATION_TYPE,
+		stage:      OperationStageImage,
 		FileName:   file,
 		status: &OperStatus{
 			Status: StatusDone,
@@ -345,9 +363,8 @@ func (op *OperMngr) startGetOldPictureFromLocalStorageOperation(getBlackPicture 
 		},
 	}
 	op.completeOperations.SetDefault(operation.Id, &operation)
-	op.logger.Info("Start old picture operation", "operationId", operation.Id, "file", operation.FileName)
+	op.logger.Info("Start black picture operation", "operationId", operation.Id, "file", operation.FileName)
 	return operation.Id, nil
-
 }
 
 func (op *OperMngr) startQueueOperation(data *NextGenerationData) (string, error) {
@@ -357,48 +374,230 @@ func (op *OperMngr) startQueueOperation(data *NextGenerationData) (string, error
 		return "", fmt.Errorf("provider not found/ Code: %s", data.Provider)
 	}
 
-	return op.startProviderOperation(provider, data.GenerationParameters, true)
+	return op.startProviderOperation(provider,
+		data.GenerationData,
+		true)
 
 }
 
-func (op *OperMngr) startProviderOperation(provider *ImageProvider, genParameters *GenerationParameters, isDirectCall bool) (string, error) {
+func (op *OperMngr) startProviderOperation(provider *ImageProvider, generationData *GenerationData, isDirectCall bool) (string, error) {
 	op.logger.Info("Start provider operation", "isDirectCall", isDirectCall)
 
+	if provider == nil || (*provider) == nil {
+		op.logger.Error("image provider is not selected")
+		return "", fmt.Errorf("image provider is not selected")
+	}
+	if generationData != nil && generationData.PromptId != "" && generationData.GenerationParameters != nil {
+		op.logger.Error("ambiguous generation data")
+		return "", fmt.Errorf("ambiguous generation data: prompt id and generation parameters are both set")
+	}
 	providerMetric := op.metrics.GetRequestTypeMetricsSafe(METRIC_TEMPLATE_OPERATION_START + (*provider).GetImageProviderCode())
 
 	var externalId string
 	var err error
+	var promptResult promptresolver.PromptResolveResult
 
-	if genParameters != nil {
-		op.logger.Debug("Start provider operation with prompt")
-		externalId, err = (*provider).GenerateByParameters(*genParameters, isDirectCall)
-	} else {
+	if !(*provider).GetProperties().IsCanWorkWithPrompt {
+		// Не может работать с промптом
+		// Генерируем операцию сразу генерации изображения
 		externalId, err = (*provider).Generate(isDirectCall)
+		if err != nil {
+			resultError := fmt.Errorf("error provider generate: %w", err)
+			op.logger.Error("Can not start operation", "error", resultError)
+			providerMetric.IncrementErrorRequest()
+
+			return "", resultError
+		}
+		providerMetric.IncrementSuccessRequest()
+		op.metrics.IncrementDaily(METRIC_TEMPLATE_OPERATION_START + (*provider).GetImageProviderCode())
+
+		operation := Operation{
+			Id:         op.generateId(),
+			Provider:   provider,
+			ExternalId: externalId,
+			Type:       (*provider).GetImageProviderCode(),
+			stage:      OperationStageImage,
+			status: &OperStatus{
+				Status: StatusPending,
+				Error:  "",
+			},
+			isDirectCall: isDirectCall,
+		}
+		op.pendingOperations.SetDefault(operation.Id, &operation)
+		return operation.Id, nil
+
+	} else {
+		// Работает с промптом и операцию надо начать с обработки промпта
+
+		if generationData == nil {
+			promptResult, err = op.promptResolver.Resolve(promptresolver.PromptRequest{Type: promptresolver.PromptRequestRandom})
+		} else if generationData.PromptId != "" {
+			promptResult, err = op.promptResolver.Resolve(promptresolver.PromptRequest{Type: promptresolver.PromptRequestByID, PromptID: generationData.PromptId})
+		} else if generationData.GenerationParameters != nil {
+			promptResult, err = op.promptResolver.Resolve(promptresolver.PromptRequest{Type: promptresolver.PromptRequestRaw,
+				Prompt: &promptmanager.PromptValue{Prompt: generationData.GenerationParameters.PromptText,
+					Negative: generationData.GenerationParameters.NegativeText,
+				}})
+		}
+		if err != nil {
+			resultError := fmt.Errorf("error resolve prompt: %w", err)
+			op.logger.Error("Can not resolve prompt", "error", resultError)
+			// TODO: Добавить отдельную метрику ошибок PromptResolver вместо метрики image-провайдера.
+			providerMetric.IncrementErrorRequest()
+
+			return "", resultError
+		}
+
+		if promptResult.IsPending {
+			if promptResult.OperationID == "" {
+				resultError := fmt.Errorf("promptResult.OperationID is empty")
+				op.logger.Error("Can not resolve prompt", "error", resultError)
+				return "", resultError
+			}
+
+			externalId = promptResult.OperationID
+
+			operation := Operation{
+				Id:         op.generateId(),
+				Provider:   provider,
+				ExternalId: externalId,
+				Type:       (*provider).GetImageProviderCode(),
+				stage:      OperationStagePrompt,
+				status: &OperStatus{
+					Status: StatusPending,
+					Error:  "",
+				},
+				isDirectCall: isDirectCall,
+			}
+			op.pendingOperations.SetDefault(operation.Id, &operation)
+			return operation.Id, nil
+		}
 	}
 
+	if promptResult.Prompt != nil {
+		externalId, err = (*provider).GenerateByParameters(
+			GenerationParameters{PromptText: promptResult.Prompt.Prompt, NegativeText: promptResult.Prompt.Negative},
+			isDirectCall)
+
+		if err != nil {
+			resultError := fmt.Errorf("error provider generate: %w", err)
+			op.logger.Error("Can not start operation", "error", resultError)
+			providerMetric.IncrementErrorRequest()
+
+			return "", resultError
+		}
+
+		providerMetric.IncrementSuccessRequest()
+		op.metrics.IncrementDaily(METRIC_TEMPLATE_OPERATION_START + (*provider).GetImageProviderCode())
+
+		operation := Operation{
+			Id:         op.generateId(),
+			Provider:   provider,
+			ExternalId: externalId,
+			Type:       (*provider).GetImageProviderCode(),
+			stage:      OperationStageImage,
+			status: &OperStatus{
+				Status: StatusPending,
+				Error:  "",
+			},
+			isDirectCall: isDirectCall,
+		}
+		op.pendingOperations.SetDefault(operation.Id, &operation)
+		return operation.Id, nil
+	}
+
+	resultError := fmt.Errorf("unexpected prompt state")
+	op.logger.Error("Can not start operation", "error", resultError)
+	// TODO: Добавить отдельную метрику некорректного результата PromptResolver вместо метрики image-провайдера.
+	providerMetric.IncrementErrorRequest()
+
+	return "", resultError
+}
+func (op *OperMngr) processPromptStage(id string, operation *Operation) (*OperStatus, error) {
+	op.logger.Debug("Process prompt stage", "id", id)
+	if operation.stage != OperationStagePrompt {
+		op.logger.Error("Can not process this stage", "stage", operation.stage)
+		return nil, fmt.Errorf("can not process this stage")
+	}
+
+	if operation.status.Status == StatusPending {
+		promptOperationResult, err := op.promptResolver.CheckOperation(operation.ExternalId)
+		if err != nil {
+			op.logger.Error("Error resolve prompt operation", "error", err)
+			return op.completeErrorOperation(id, operation, err), nil
+		}
+
+		if promptOperationResult.IsPending {
+			return &OperStatus{Status: StatusPending}, nil
+		}
+
+		if promptOperationResult.Prompt == nil || promptOperationResult.Prompt.Prompt == "" {
+			op.logger.Error("Empty prompt")
+			return op.completeErrorOperation(id, operation, fmt.Errorf("empty prompt")), nil
+		}
+
+		provider := operation.Provider
+		imageGenerateOperationId, err := (*provider).GenerateByParameters(GenerationParameters{
+			PromptText:   promptOperationResult.Prompt.Prompt,
+			NegativeText: promptOperationResult.Prompt.Negative,
+		}, operation.isDirectCall)
+		if err != nil {
+			op.logger.Error("Error start image generate operation", "error", err)
+			return op.completeErrorOperation(id, operation, err), nil
+		}
+
+		operation.ExternalId = imageGenerateOperationId
+		operation.stage = OperationStageImage
+		operation.status = &OperStatus{Status: StatusPending}
+
+		op.pendingOperations.SetDefault(operation.Id, operation)
+		return operation.status, nil
+
+	} else {
+		op.logger.Error("Unexpected prompt operation status", "status", operation.status)
+		return op.completeErrorOperation(id, operation, fmt.Errorf("unexpected prompt operation status")), nil
+	}
+}
+
+func (op *OperMngr) processImageStage(id string, operation *Operation) (*OperStatus, error) {
+	op.logger.Debug("Process image stage", "id", id)
+	if operation.stage != OperationStageImage {
+		op.logger.Error("Can not process this stage", "stage", operation.stage)
+		return nil, fmt.Errorf("can not process this stage")
+	}
+
+	provider := operation.Provider
+
+	isNeedSaveLocalFiles := (*provider).GetProperties().IsNeedSaveLocalFiles
+
+	ydOperationResult, imageData, err := (*provider).GetImageSlice(operation.ExternalId)
 	if err != nil {
-		resultError := fmt.Errorf("error provider generate: %w", err)
-		op.logger.Error("Can not start operation", "error", resultError)
-		providerMetric.IncrementErrorRequest()
-
-		return "", resultError
+		op.logger.Error("Get image error", "error", err)
+		return op.completeErrorOperation(id, operation, err), nil
 	}
 
-	providerMetric.IncrementSuccessRequest()
-	op.metrics.IncrementDaily(METRIC_TEMPLATE_OPERATION_START + (*provider).GetImageProviderCode())
+	if ydOperationResult {
+		op.logger.Debug("Generate image completed", "id", operation.Id)
 
-	operation := Operation{
-		Id:         op.generateId(),
-		Provider:   provider,
-		ExternalId: externalId,
-		Type:       YandexArt,
-		status: &OperStatus{
-			Status: StatusPending,
-			Error:  "",
-		},
+		fileName, err := op.saveFiles(id, imageData, isNeedSaveLocalFiles)
+		if err != nil {
+			op.logger.Error("Error save image files", "error", err)
+			return op.completeErrorOperation(id, operation, err), nil
+		}
+
+		op.logger.Debug("Operation completed", "id", operation.Id, "fileName", fileName)
+		operStatus := &OperStatus{Status: StatusDone, Error: ""}
+		completeOperation := operation
+		completeOperation.status = operStatus
+		completeOperation.FileName = fileName
+		op.completeOperations.SetDefault(id, completeOperation)
+		op.pendingOperations.Delete(id)
+		return operStatus, nil
+
 	}
-	op.pendingOperations.SetDefault(operation.Id, &operation)
-	return operation.Id, nil
+
+	return &OperStatus{Status: StatusPending}, nil
+
 }
 
 func (op *OperMngr) GetOperationStatus(id string) (*OperStatus, error) {
@@ -406,47 +605,39 @@ func (op *OperMngr) GetOperationStatus(id string) (*OperStatus, error) {
 	defer op.idMutex.ReleaseLock(id)
 	lock.Lock()
 	defer lock.Unlock()
-	operation, ok := op.pendingOperations.Get(id)
+	rawOperation, ok := op.pendingOperations.Get(id)
 
 	if !ok {
 		operation, ok := op.completeOperations.Get(id)
 		if !ok {
-			resultError := fmt.Errorf("operation not found %v", id)
+			resultError := fmt.Errorf("rawOperation not found %v", id)
 			op.logger.Error("Operation not found", "error", resultError)
 			return nil, resultError
 		}
 
 		return operation.(*Operation).status, nil
 	}
-	provider := operation.(*Operation).Provider
 
-	isNeedSaveLocalFiles := (*provider).GetProperties().IsNeedSaveLocalFiles
-
-	ydOperationResult, imageData, err := (*provider).GetImageSlice(operation.(*Operation).ExternalId)
-	if err != nil {
-		return nil, err
+	operation := rawOperation.(*Operation)
+	switch operation.stage {
+	case OperationStagePrompt:
+		return op.processPromptStage(id, operation)
+	case OperationStageImage:
+		return op.processImageStage(id, operation)
+	default:
+		op.logger.Error("Unexpected operation stage", "stage", operation.stage)
+		return op.completeErrorOperation(id, operation, fmt.Errorf("unexpected operation stage")), nil
 	}
 
-	if ydOperationResult {
-		op.logger.Debug("Operation completed", "id", operation.(*Operation).Id)
-		operStatus := &OperStatus{Status: StatusDone, Error: ""}
+}
 
-		fileName, err := op.saveFiles(id, imageData, isNeedSaveLocalFiles)
-		if err != nil {
-			operStatus = &OperStatus{Status: StatusError, Error: err.Error()}
-		}
-
-		op.logger.Debug("Operation completed", "id", operation.(*Operation).Id, "fileName", fileName)
-
-		completeOperation := operation.(*Operation)
-		completeOperation.status = operStatus
-		completeOperation.FileName = fileName
-		op.completeOperations.SetDefault(id, completeOperation)
-		op.pendingOperations.Delete(id)
-
-	}
-
-	return &OperStatus{Status: StatusPending}, nil
+func (op *OperMngr) completeErrorOperation(id string, errorOperation *Operation, err error) *OperStatus {
+	errorOperation.status = &OperStatus{
+		Status: StatusError,
+		Error:  err.Error()}
+	op.completeOperations.SetDefault(id, errorOperation)
+	op.pendingOperations.Delete(id)
+	return errorOperation.status
 }
 
 func (op *OperMngr) saveFiles(id string, imageData []byte, isNeedSaveLocalFiles bool) (string, error) {
